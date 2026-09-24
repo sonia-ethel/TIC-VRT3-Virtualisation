@@ -425,3 +425,155 @@ Après activation du pare-feu `pf`, un premier test de ping semblait indiquer qu
 - Règles pf chargées (`pfctl -sr` ou `pfctl -vvsr`)
 - Ping échoué depuis Debian après activation de pf (bon sens de test)
 - Snapshot post-install-propre créé
+
+## OpenBSD-UNIX4
+
+### Fiche de la VM
+
+| Élément | Valeur |
+|---|---|
+| Système | OpenBSD 7.9 (amd64) |
+| ISO | `install79.iso` |
+| Hostname | `openbsd-unix4` |
+| RAM / CPU / Disque | 1536 Mo (768 Mo au départ, voir incident 4) / 1 CPU / 10 Go VDI dynamique |
+| Réseau | Adaptateur 1 NAT (SSH hôte 2225 vers invité 22), Adaptateur 2 Host-Only |
+| IP Host-Only | `192.168.56.13` sur `em1` (statique, posée dans l'installeur) |
+| Élévation de droits | `doas` (natif OpenBSD) |
+| Gestionnaire de services | rc.d, piloté avec `rcctl` |
+| Pare-feu | `pf` (natif, actif par défaut) |
+| Snapshot | `post-install-propre` |
+
+### Installation
+
+Installeur texte `install`, réponses principales :
+- clavier `default` (US), hostname `openbsd-unix4`
+- `em0` en `autoconf` (DHCP via le NAT), `em1` en IPv4 statique `192.168.56.13/255.255.255.0`, IPv6 désactivée (`none`) sur les deux
+- `sshd` démarré par défaut, pas de X Window, login root en SSH refusé
+- utilisateur `sonia` (ajouté automatiquement au groupe `wheel`)
+- fuseau `Europe/Paris`
+- disque `wd0`, disque entier, partitionnement automatique : `/` (a), swap (b), `/usr` (d), `/home` (e, monté en `nodev,nosuid`)
+- sets depuis `cd0`, sets graphiques (`x*`) et jeux (`game*`) retirés
+
+Choix : OpenBSD découpe le système en plusieurs partitions pour pouvoir appliquer des options de montage restrictives (ex. `nosuid` sur `/home`), là où Debian et Alpine mettent tout dans une seule partition.
+
+### SSH et droits administrateur
+
+```
+ssh -p 2225 sonia@127.0.0.1
+id                                   # sonia est dans wheel
+su -
+echo "permit persist :wheel" > /etc/doas.conf
+exit
+doas id                              # uid=0(root)
+```
+
+Choix : `doas` est l'outil natif d'OpenBSD (créé par l'équipe OpenBSD, repris ensuite par Alpine). Contrairement à FreeBSD où rien n'était fourni et où `sudo` a été installé, ici l'outil natif a été conservé. Il est présent mais sans aucune règle par défaut : il faut créer `/etc/doas.conf`.
+
+### Mises à jour
+
+```
+doas syspatch          # correctifs du système de base (19 appliqués)
+doas pkg_add -u        # paquets tiers
+syspatch -l            # liste des correctifs installés
+uname -a               # GENERIC#399 avant, GENERIC#11 après : noyau corrigé chargé
+```
+
+OpenBSD sépare le système de base (`syspatch`) des paquets tiers (`pkg_add`). Après `syspatch`, le noyau est ré-assemblé dans un ordre aléatoire (KARL, Kernel Address Randomized Link) : chaque machine a un noyau unique, et l'agencement change à chaque démarrage, ce qui empêche un attaquant de s'appuyer sur des adresses mémoire connues d'avance. Les bibliothèques système bénéficient du même principe (service `library_aslr`).
+
+### Réseau
+
+```
+ifconfig em1                  # inet 192.168.56.13
+cat /etc/hostname.em1         # un fichier de configuration par interface
+ping -c 4 192.168.56.10       # depuis OpenBSD vers Debian-UNIX1 : OK
+ping -c 4 192.168.56.13       # depuis Debian-UNIX1 vers OpenBSD : OK (avant pare-feu)
+```
+
+### Services
+
+```
+rcctl ls on                   # services activés au démarrage
+doas rcctl ls started         # services lancés (nécessite root)
+rcctl check sshd              # sshd(ok)
+pgrep -l sshd                 # PID sshd : 5106
+doas rcctl restart sshd
+pgrep -l sshd                 # PID sshd : 74938, sessions sshd-session inchangées
+```
+
+Le PID de `sshd` change, preuve du redémarrage. Les processus `sshd-session` (sessions SSH ouvertes) ne changent pas : les connexions en cours survivent au redémarrage du service.
+
+### Bonus : pare-feu `pf`
+
+`pf` est actif dès l'installation (`pfctl -si` : `Status: Enabled`), avec des règles par défaut permissives (`block return all` puis `pass all` : dans `pf`, la dernière règle correspondante l'emporte).
+
+```
+doas pkg_add nano
+doas cp /etc/pf.conf /etc/pf.conf.orig
+doas nano /etc/pf.conf
+```
+
+Contenu de `/etc/pf.conf` :
+```
+set skip on lo
+block all
+pass out all
+pass in on { em0 em1 } proto tcp to port 22
+```
+
+```
+doas pfctl -nf /etc/pf.conf   # vérification de syntaxe sans appliquer
+doas pfctl -f /etc/pf.conf    # chargement
+doas pfctl -sr                # règles actives
+```
+
+Tests :
+
+| Test | Lancé depuis | Résultat |
+|---|---|---|
+| `ping 192.168.56.13` | Debian-UNIX1 | Bloqué |
+| `ssh -p 2225 sonia@127.0.0.1` | Windows | OK |
+| `ping 192.168.56.10` | OpenBSD-UNIX4 | OK (grâce à `pass out all`, `pf` étant stateful) |
+
+Persistance : `pf` relit `/etc/pf.conf` à chaque démarrage, vérifié après `reboot`.
+
+### Problèmes rencontrés et solutions
+
+**1. Hostname saisi par erreur**
+Problème : `sonia` saisi à la question `System hostname?` (confusion avec le nom d'utilisateur).
+Solution : Ctrl + C pour sortir vers le shell de l'installeur, puis `install` pour relancer l'installation avec `openbsd-unix4`.
+
+**2. Nom du disque (`no such disk`)**
+Problème : `sd0` saisi comme disque racine, refusé.
+Cause : OpenBSD nomme les disques selon le contrôleur : `wd` pour IDE/SATA (émulé par VirtualBox ici), `sd` pour SCSI/USB.
+Solution : sélection de `wd0`, proposé par défaut.
+
+**3. Clavier QWERTY dans la console**
+Problème : console en QWERTY, clavier physique AZERTY, impossible de taper `-` et `*` pour désélectionner les sets.
+Solution : taper selon la position QWERTY (`-` sur la touche `)`, `*` avec Shift + `8`, `a` sur la touche `Q`, `m` sur la touche `,`). Clavier laissé en US volontairement pour éviter le blocage rencontré sur FreeBSD. Le problème disparaît ensuite en travaillant en SSH depuis Windows. Attention : les mots de passe créés dans l'installeur l'ont été en QWERTY.
+
+**4. RAM insuffisante pour le relinking du noyau**
+Problème : `doas syspatch` bloqué plus de 20 minutes sur `Relinking to create unique kernel...`.
+Diagnostic avec `top` depuis une deuxième session SSH : processus `ld` à 78 % de CPU, swap saturée (255M/256M), 30 Mo de RAM libre, CPU majoritairement en `sys` et `intr` (la machine passe son temps à échanger entre RAM et disque).
+Solution : attendre la fin sans interrompre (couper un relinking peut laisser le noyau incohérent), puis passer la VM de 768 Mo à 1536 Mo. Le relinking automatique au démarrage suivant ne prend plus qu'une à deux minutes.
+
+**5. Horloge décalée de 2 heures**
+Problème : heure affichée à 13h au lieu de 11h.
+Cause : VirtualBox fournit l'heure locale, OpenBSD suppose que l'horloge matérielle est en UTC et ajoute le décalage de Paris.
+Solution : Configuration > Système > Carte mère > cocher "Horloge matérielle en temps UTC".
+
+**6. `syspatch` refusé juste après le redémarrage**
+Message : `cannot apply patches while reorder_kernel is running`.
+Cause : au démarrage, OpenBSD relance le relinking du noyau en arrière-plan, et `syspatch` refuse de modifier le noyau pendant cette opération.
+Solution : attendre quelques minutes et relancer.
+
+### Captures
+
+- Réglages réseau VirtualBox (redirection 2225 et Host-Only)
+- Fin d'installation (`CONGRATULATIONS!`)
+- Connexion SSH, `id`, configuration et test de `doas`
+- `syspatch`, `pkg_add -u`, `top` pendant le relinking
+- `date`, `uname -a`, `syspatch -l`
+- `ifconfig em1` et pings croisés
+- `rcctl` et redémarrage de `sshd` (PID avant et après)
+- `pfctl -sr` avant et après, les trois tests de pare-feu, règles après reboot
+- Snapshot `post-install-propre`
