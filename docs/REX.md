@@ -27,12 +27,12 @@ C:\Users\s.montchon\Downloads\ETNA\TIC-VRT3
 
 Cet emplacement a été choisi car hors synchronisation OneDrive (contrairement à Documents/Images/Bureau qui sont synchronisés automatiquement par la politique de l'entreprise), pour éviter tout risque de corruption des fichiers `.vdi` pendant leur écriture par VirtualBox.
 
-### Tableau récapitulatif des VMs (mise à jour)
+### Tableau récapitulatif des VMs 
 
 | Nom VM | OS | Version | IP Host-Only | Rôle | Mode réseau |
 |---|---|---|---|---|---|
 | Debian-UNIX1 | Debian | 13 Trixie (64-bit) | 192.168.56.10 | UNIX #1 / hyperviseur de base | NAT (port 2222) et Host-Only |
-| Alpine-UNIX2 | Alpine Linux | 3.24.1 (64-bit) | 192.168.56.11 | UNIX #2 / diversité minimaliste (musl, OpenRC) | NAT (port 2223) et Host-Only |
+
 
 ### Configuration matérielle de la VM
 
@@ -99,9 +99,10 @@ Puis restauration du snapshot `post-install-propre` depuis VirtualBox, suivie d'
 
 ### Snapshots
 
-| Nom | Description | Date |
-|---|---|---|
-| post-install-propre | État juste après installation, sudo configuré, SSH fonctionnel | 31/08/2026 |
+| Nom | VM | Description | Date |
+|---|---|---|---|
+| post-install-propre | Debian-UNIX1 | État juste après installation, sudo configuré, SSH fonctionnel | 31/08/2026 |
+
 
 Rollback testé et validé : création d'un fichier test, restauration du snapshot, disparition confirmée du fichier après redémarrage.
 
@@ -136,6 +137,13 @@ Après la commande `sudo shutdown now` dans la VM en vue de tester le rollback, 
 ## Étape 2 : 4 systèmes UNIX (diversité obligatoire)
 
 ### Alpine-UNIX2
+
+### Tableau récapitulatif des VMs (mise à jour)
+
+| Nom VM | OS | Version | IP Host-Only | Rôle | Mode réseau |
+|---|---|---|---|---|---|
+| Debian-UNIX1 | Debian | 13 Trixie (64-bit) | 192.168.56.10 | UNIX #1 / hyperviseur de base | NAT (port 2222) et Host-Only |
+| Alpine-UNIX2 | Alpine Linux | 3.24.1 (64-bit) | 192.168.56.11 | UNIX #2 / diversité minimaliste (musl, OpenRC) | NAT (port 2223) et Host-Only |
 
 #### Configuration matérielle de la VM
 
@@ -268,4 +276,152 @@ Après avoir configuré l'IP statique `192.168.56.11` sur l'interface `eth1` d'A
 - Pilotage du service sshd (status, restart, status)
 - Règles iptables (`iptables -L -n -v`) après configuration
 - Ping échoué depuis Debian après activation du pare-feu (preuve du blocage)
+- Snapshot post-install-propre créé
+
+### FreeBSD-UNIX3
+
+### Tableau récapitulatif des VMs (mise à jour)
+
+| Nom VM | OS | Version | IP Host-Only | Rôle | Mode réseau |
+|---|---|---|---|---|---|
+| Debian-UNIX1 | Debian | 13 Trixie (64-bit) | 192.168.56.10 | UNIX #1 / hyperviseur de base | NAT (port 2222) et Host-Only |
+| Alpine-UNIX2 | Alpine Linux | 3.24.1 (64-bit) | 192.168.56.11 | UNIX #2 / diversité minimaliste (musl, OpenRC) | NAT (port 2223) et Host-Only |
+| Freebsd-UNIX3 | FreeBSD |(64-bit) | 192.168.56.12 | UNIX #3 | NAT (port 2224) et Host-Only |
+
+#### Configuration matérielle de la VM
+
+| Paramètre | Valeur |
+|---|---|
+| RAM | 1024 Mo |
+| CPU | 1 |
+| Disque | 8-10 Go, VDI, dynamiquement alloué |
+| Type OS déclaré dans VirtualBox | FreeBSD (64-bit) |
+| Schéma de partition | GPT, auto (UFS) |
+
+#### Configuration réseau
+
+**Adaptateur 1 (NAT)**
+
+| Nom | Protocole | Port hôte | Port invité |
+|---|---|---|---|
+| SSH | TCP | 2224 | 22 |
+
+**Adaptateur 2 (Host-Only)**
+- Réseau : `VirtualBox Host-Only Ethernet Adapter`
+- IP statique : `192.168.56.12/24`, configurée dans `/etc/rc.conf` (interface `em1`)
+
+#### Installation
+
+Installation via `bsdinstall` (installeur texte à onglets, différent de `setup-alpine`) : clavier passé en `US` par défaut (les dispositions françaises proposées faisaient boucler l'écran de test clavier, contournement documenté en incident), hostname `freebsd-unix3`, partitionnement GPT/UFS automatique, création de l'utilisateur admin `sonia` avec ajout explicite au groupe `wheel`, service `sshd` activé.
+
+#### Commandes importantes utilisées
+
+**Installation et activation de sudo**
+
+FreeBSD n'installe pas `sudo` par défaut (philosophie native `su` + groupe `wheel`). Installé volontairement pour rester cohérent avec le reste du parc (Debian/Alpine) :
+```bash
+su
+pkg install sudo
+visudo   # décommenter : %wheel ALL=(ALL:ALL) ALL
+exit
+sudo whoami   # confirme root
+```
+
+**Mise à jour du système**
+
+Cette version de FreeBSD (15.1-RELEASE) utilise `pkgbase`, où le système de base est lui-même géré par `pkg` : `freebsd-update` renvoie une erreur d'incompatibilité et n'est pas utilisable. Mise à jour unifiée (base + paquets tiers) :
+```bash
+sudo pkg update
+sudo pkg upgrade
+```
+Résultat : système déjà à jour (image récente).
+
+**Configuration de l'IP Host-Only statique**
+
+Contenu ajouté dans `/etc/rc.conf` :
+```
+ifconfig_em1="inet 192.168.56.12 netmask 255.255.255.0"
+```
+```bash
+sudo service netif restart
+ifconfig em1
+```
+
+**Test réseau inter-VM**
+```bash
+# Depuis FreeBSD-UNIX3
+ping -c 4 192.168.56.10   # Debian, OK
+ping -c 4 192.168.56.11   # Alpine, échoue (pare-feu Alpine actif, cohérent)
+# Depuis Debian-UNIX1
+ping -c 4 192.168.56.12   # OK
+```
+
+**Services actifs et pilotage d'un service**
+```bash
+service -e
+sudo service sshd status
+sudo service sshd restart
+sudo service sshd status
+```
+FreeBSD utilise le système `rc.d` (scripts dans `/etc/rc.d/`), différent de systemd (Debian) et d'OpenRC (Alpine). Service piloté en exemple : `sshd`, redémarré avec succès (changement de PID confirmé).
+
+**Bonus : pare-feu léger avec pf**
+
+FreeBSD utilise `pf` (Packet Filter), pare-feu natif déjà présent dans le noyau (pas d'installation de paquet requise), contrairement à `iptables` sur Alpine qui nécessite `apk add iptables`.
+
+Contenu de `/etc/pf.conf` :
+```
+ext_if = "em0"
+hostonly_if = "em1"
+
+set skip on lo
+
+block in all
+pass out all
+
+pass in on $ext_if proto tcp to port 22
+pass in on $hostonly_if proto tcp to port 22
+```
+
+```bash
+sudo sysrc pf_enable="YES"
+sudo service pf start
+sudo pfctl -sr
+```
+
+Contrairement à `iptables` (où une règle explicite `ESTABLISHED,RELATED` est nécessaire), `pf` gère nativement le suivi des connexions autorisées à revenir grâce à son filtrage stateful (`keep state`, ajouté automatiquement par `pf` à chaque règle `pass`).
+
+Test de validation : ping depuis Debian-UNIX1 vers FreeBSD-UNIX3 refusé (`100% packet loss`) après activation de `pf`, alors que la connexion SSH reste fonctionnelle. Vérification des compteurs par règle avec `sudo pfctl -vvsr` : la règle `block drop in all` comptabilise bien les paquets entrants non autorisés, les règles SSH comptabilisent le trafic légitime.
+
+### Snapshots (mise à jour)
+
+| Nom | VM | Description | Date |
+|---|---|---|---|
+| post-install-propre | Debian-UNIX1 | État juste après installation, sudo configuré, SSH fonctionnel | 31/08/2026 |
+| post-install-propre | Alpine-UNIX2 | Alpine 3.24.1 installée, SSH, iptables et IP Host-Only configurés | 07/09/2026 |
+| post-install-propre | FreeBSD-UNIX3 | FreeBSD 15.1-RELEASE installée, sudo, pf et IP Host-Only configurés | 24/09/2026 |
+
+### Problèmes rencontrés et solutions (suite)
+
+**6. Boucle infinie sur l'écran de sélection clavier français dans bsdinstall**
+
+Lors de l'installation de FreeBSD, la sélection de n'importe quelle disposition clavier française (standard, accent keys, MacBook) faisait échouer silencieusement l'écran de test de clavier de `bsdinstall`, renvoyant en boucle au même écran. Cause probable : incompatibilité entre certaines dispositions AZERTY proposées et le clavier émulé par VirtualBox pour cette version de l'installeur. Solution : sélection de la disposition `US` (QWERTY) par défaut pour dérouler l'installation, avec vigilance accrue sur la saisie des champs texte pendant l'installateur (positions de touches différentes). Le clavier français pourra être configuré après coup via `/etc/rc.conf` (`keymap="fr.kbd"`) si nécessaire pour l'usage quotidien en console.
+
+**7. Faux négatif de test réseau : ping testé depuis la mauvaise machine**
+
+Après activation du pare-feu `pf`, un premier test de ping semblait indiquer que le trafic ICMP n'était pas bloqué (`0% packet loss`). Cause : le ping avait été lancé depuis FreeBSD-UNIX3 elle-même vers sa propre IP Host-Only (`192.168.56.12`), ce qui passe systématiquement par l'interface loopback (`lo0`, explicitement exemptée du filtrage par `set skip on lo`), sans jamais traverser `em1` ni être évalué par les règles `pf`. Solution : refaire le test depuis une autre VM (Debian-UNIX1), confirmant cette fois le blocage attendu (`100% packet loss`). Retenu comme point de vigilance méthodologique pour les tests réseau restants (toujours vérifier la machine source du test, pas seulement la destination).
+
+### Captures d'écran à ajouter (dossier `captures/`)
+
+- Réglages VM FreeBSD-UNIX3 (RAM, CPU, disque, ISO attachée)
+- Configuration réseau Adaptateur 1 (NAT + redirection port 2224) et Adaptateur 2 (Host-Only)
+- Écran de fin d'installation / premier login réussi
+- Connexion SSH réussie depuis PowerShell
+- Configuration et test de sudo (`sudo whoami` → root)
+- Résultat pkg update/upgrade (système à jour)
+- `ifconfig em1` montrant l'IP statique 192.168.56.12
+- Tests de ping inter-VM (FreeBSD→Debian OK, FreeBSD→Alpine échoué, Debian→FreeBSD OK)
+- `service -e` et pilotage de sshd (status/restart/status)
+- Règles pf chargées (`pfctl -sr` ou `pfctl -vvsr`)
+- Ping échoué depuis Debian après activation de pf (bon sens de test)
 - Snapshot post-install-propre créé
