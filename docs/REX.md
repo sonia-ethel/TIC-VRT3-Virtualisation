@@ -16,13 +16,15 @@
 ### Organisation du projet
 
 Toutes les VMs et fichiers du projet sont isolés dans :
-C:\Users\s.montchon\Downloads\ETNA\TIC-VRT3
-├── VMs
-├── ISO
-├── docs
-├── captures
-├── scripts
-└── containers\
+```text
+C:\Users\s.montchon\Downloads\ETNA\TIC-VRT3\
+├── VMs\          # fichiers des machines virtuelles VirtualBox
+├── ISO\          # images d'installation des systèmes
+├── docs\         # REX.md et documentation
+├── captures\     # captures d'écran des étapes clés
+├── scripts\      # scripts utilisés pendant le projet
+└── containers\   # Dockerfile et docker-compose.yml (Étape 5)
+```
 
 
 Cet emplacement a été choisi car hors synchronisation OneDrive (contrairement à Documents/Images/Bureau qui sont synchronisés automatiquement par la politique de l'entreprise), pour éviter tout risque de corruption des fichiers `.vdi` pendant leur écriture par VirtualBox.
@@ -428,6 +430,16 @@ Après activation du pare-feu `pf`, un premier test de ping semblait indiquer qu
 
 ## OpenBSD-UNIX4
 
+### Tableau récapitulatif des VMs (mise à jour)
+
+| Nom VM | OS | Version | IP Host-Only | Rôle | Mode réseau |
+|---|---|---|---|---|---|
+| Debian-UNIX1 | Debian | 13 Trixie (64-bit) | 192.168.56.10 | UNIX #1 / hyperviseur de base | NAT (port 2222) et Host-Only |
+| Alpine-UNIX2 | Alpine Linux | 3.24.1 (64-bit) | 192.168.56.11 | UNIX #2 / diversité minimaliste (musl, OpenRC) | NAT (port 2223) et Host-Only |
+| Freebsd-UNIX3 | FreeBSD |(64-bit) | 192.168.56.12 | UNIX #3 | NAT (port 2224) et Host-Only |
+| Openbsd-UNIX4 | OpenBSD 7.9 | (amd64) | 192.168.56.13 | UNIX #4 | NAT (port 2225) et Host-Only |
+
+
 ### Fiche de la VM
 
 | Élément | Valeur |
@@ -535,6 +547,16 @@ Tests :
 | `ping 192.168.56.10` | OpenBSD-UNIX4 | OK (grâce à `pass out all`, `pf` étant stateful) |
 
 Persistance : `pf` relit `/etc/pf.conf` à chaque démarrage, vérifié après `reboot`.
+
+### Snapshots (mise à jour)
+
+| Nom | VM | Description | Date |
+|---|---|---|---|
+| post-install-propre | Debian-UNIX1 | État juste après installation, sudo configuré, SSH fonctionnel | 31/08/2026 |
+| post-install-propre | Alpine-UNIX2 | Alpine 3.24.1 installée, SSH, iptables et IP Host-Only configurés | 07/09/2026 |
+| post-install-propre | FreeBSD-UNIX3 | FreeBSD 15.1-RELEASE installée, sudo, pf et IP Host-Only configurés | 24/09/2026 |
+| post-install-propre | OpenBSD-UNIX4 | OpenBSD 7.9 (amd64) installée, sudo, SSH et IP Host-Only configurés | 24/09/2026 |
+
 
 ### Problèmes rencontrés et solutions
 
