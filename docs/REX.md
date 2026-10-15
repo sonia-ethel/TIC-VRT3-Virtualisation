@@ -599,3 +599,114 @@ Solution : attendre quelques minutes et relancer.
 - `rcctl` et redémarrage de `sshd` (PID avant et après)
 - `pfctl -sr` avant et après, les trois tests de pare-feu, règles après reboot
 - Snapshot `post-install-propre`
+
+## Étape 3 : Dualboot Debian / Windows
+
+## Fiche de la VM
+
+| Élément | Valeur |
+|---|---|
+| Nom | `Dualboot-DEB-WIN` |
+| Hyperviseur | VirtualBox 7.2.10 (moteur d'exécution : Hyper-V, voir incident 1) |
+| RAM / CPU | 4096 Mo / 2 CPU |
+| Disque | 80 Go VDI dynamique |
+| Firmware | UEFI, Secure Boot activé, TPM 2.0 (simulés par VirtualBox) |
+| Contrôleur graphique | VMSVGA (voir incident 1) |
+| Système 1 | Windows 11 Professionnel, installé sans clé (non activé, usage de démonstration) |
+| Système 2 | Debian 13 [À COMPLÉTER : version exacte, environnement de bureau éventuel] |
+| Bootloader | GRUB (avec `os-prober` pour détecter Windows) |
+| Snapshots | `windows-seul`, `dualboot-ok` |
+
+## Notions clés
+
+**Le bootloader** : programme lancé par le firmware au démarrage, qui choisit quel système démarrer. Windows a le sien (Windows Boot Manager), Debian a GRUB. Dans un dualboot, GRUB sert de point d'entrée unique car il détecte Windows et l'ajoute à son menu.
+
+**Ordre d'installation** : Windows d'abord, Debian ensuite. L'installeur de Windows ignore les autres systèmes et impose son propre bootloader ; en installant Debian en dernier, GRUB est posé en dernier et propose les deux systèmes.
+
+**BIOS / MBR contre UEFI / GPT** : en BIOS, un seul emplacement de démarrage au début du disque, qu'un système peut écraser. En UEFI, une partition système EFI (ESP) accueille le bootloader de chaque système dans son propre dossier, et le firmware suit un ordre de démarrage enregistré. Windows 11 impose l'UEFI.
+
+**TPM 2.0 et Secure Boot** : exigences de Windows 11. Le TPM est une puce de sécurité qui stocke des clés ; le Secure Boot n'autorise que les bootloaders signés. VirtualBox 7 simule les deux. Debian reste compatible grâce à `shim`, un chargeur signé par Microsoft qui lance ensuite GRUB.
+
+## Préparation
+
+- ISO : `Windows11_Client_x64_fr-fr_26300_9457.iso` (téléchargement officiel Microsoft) et [À COMPLÉTER : ISO Debian utilisée]
+- Création de la VM avec l'installation automatique (unattended) **désactivée**, pour pouvoir choisir le partitionnement à la main
+
+## Installation de Windows
+
+- Langue et clavier : Français
+- Clé de produit : "Je n'ai pas de clé de produit"
+- Édition : Windows 11 Professionnel (accès plus simple à un compte local que l'édition Famille)
+- Partitionnement manuel :
+
+| Partition | Taille | Type | Rôle |
+|---|---|---|---|
+| 1 | 200 Mo | Système | Partition système EFI (ESP) |
+| 2 | 16 Mo | MSR | Réservée à Windows |
+| 3 | 55 Go | Principale | Windows 11 |
+| (non alloué) | ~24,8 Go | | Réservé à Debian |
+
+- Compte : [À COMPLÉTER : compte local ou autre, et comment]
+- Snapshot `windows-seul` : [À COMPLÉTER]
+
+## Installation de Debian
+
+[À COMPLÉTER : options choisies dans l'installeur, partitionnement de l'espace libre, installation de GRUB]
+
+Partitionnement final du disque :
+
+| Partition | Taille | Type | Rôle |
+|---|---|---|---|
+| [À COMPLÉTER] | | | |
+
+## Démonstration du dualboot
+
+[À COMPLÉTER : menu GRUB visible, démarrage sur Debian, démarrage sur Windows, commandes de vérification]
+
+```
+[À COMPLÉTER : ex. lsblk, efibootmgr, ls /boot/efi/EFI]
+```
+
+- Snapshot `dualboot-ok` : [À COMPLÉTER]
+
+## Incident bootloader et réparation (incident obligatoire)
+
+**Symptôme** : [À COMPLÉTER]
+
+**Cause** : [À COMPLÉTER]
+
+**Diagnostic** : [À COMPLÉTER]
+
+**Réparation** :
+```
+[À COMPLÉTER : commandes utilisées]
+```
+
+**Vérification** : [À COMPLÉTER]
+
+## Problèmes rencontrés et solutions
+
+**1. Écran noir indéfini au démarrage de l'installeur Windows**
+Symptôme : après "Press any key to boot from CD or DVD", écran noir pendant plus de 20 minutes, alors que la VM consommait du processeur (gestionnaire des tâches).
+Diagnostic : l'infobulle de l'icône du moteur d'exécution (barre d'état de la VM) indique Hyper-V. Windows garde Hyper-V actif (nécessaire à WSL et Docker Desktop sur ce PC), donc VirtualBox ne peut pas utiliser VT-x directement et passe par Hyper-V, beaucoup plus lent. L'installeur tournait, mais sans affichage.
+Solution : contrôleur graphique passé de VBoxSVGA à VMSVGA (Configuration > Affichage), malgré l'avertissement "paramètre invalide" de VirtualBox. L'installeur s'affiche ensuite normalement. Désactiver Hyper-V a été écarté : cela casserait WSL et Docker Desktop, et c'est un PC d'entreprise.
+
+**2. Partition refusée par l'installeur Windows**
+Symptôme : "Windows 11 ne peut pas être installé sur le disque 0 partition 3", détail : le lecteur doit avoir au moins 52 Go.
+Cause : le nouvel installeur de Windows 11 vérifie la taille de la partition d'installation (52 Go minimum), en plus des 64 Go exigés pour le disque.
+Solution : suppression de la partition de 50 Go et recréation à 55 Go (56320 Mo). Il reste ~24,8 Go pour Debian.
+
+**3.** [À COMPLÉTER]
+
+## Captures
+
+- [ ] Réglages Système de la VM (UEFI, TPM 2.0, Secure Boot)
+- [ ] Écran des partitions avant installation de Windows
+- [ ] Fin d'installation de Windows
+- [ ] Partitionnement dans l'installeur Debian
+- [ ] Menu GRUB avec les deux systèmes
+- [ ] Debian démarrée
+- [ ] Windows démarré depuis GRUB
+- [ ] Incident : démarrage direct sur Windows sans menu GRUB
+- [ ] Réparation
+- [ ] Menu GRUB de retour
