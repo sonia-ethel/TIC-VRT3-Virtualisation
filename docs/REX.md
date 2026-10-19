@@ -602,111 +602,227 @@ Solution : attendre quelques minutes et relancer.
 
 ## Étape 3 : Dualboot Debian / Windows
 
-## Fiche de la VM
+### Démarche
+
+Deux tentatives ont été menées :
+
+1. **VirtualBox** (VM `Dualboot-DEB-WIN`) : abandonnée après plusieurs écrans noirs (incidents 1 à 3). Sur ce PC, Hyper-V reste actif en permanence (WSL, Docker Desktop, sécurité basée sur la virtualisation), donc VirtualBox fonctionne en mode dégradé à travers Hyper-V. La VM est conservée comme preuve.
+2. **Hyper-V** (VM `Dualboot-DEB-WIN-HV`) : hyperviseur natif de Windows, déjà actif sur la machine, donc sans couche intermédiaire. C'est la VM finale du dualboot.
+
+Le changement d'approche a été validé par le formateur, à condition d'en expliquer les raisons dans ce REX.
+
+### Fiche de la VM finale
 
 | Élément | Valeur |
 |---|---|
-| Nom | `Dualboot-DEB-WIN` |
-| Hyperviseur | VirtualBox 7.2.10 (moteur d'exécution : Hyper-V, voir incident 1) |
-| RAM / CPU | 4096 Mo / 2 CPU |
-| Disque | 80 Go VDI dynamique |
-| Firmware | UEFI, Secure Boot activé, TPM 2.0 (simulés par VirtualBox) |
-| Contrôleur graphique | VMSVGA (voir incident 1) |
-| Système 1 | Windows 11 Professionnel, installé sans clé (non activé, usage de démonstration) |
-| Système 2 | Debian 13 [À COMPLÉTER : version exacte, environnement de bureau éventuel] |
-| Bootloader | GRUB (avec `os-prober` pour détecter Windows) |
-| Snapshots | `windows-seul`, `dualboot-ok` |
+| Nom | `Dualboot-DEB-WIN-HV` |
+| Hyperviseur | Hyper-V (Gestionnaire Hyper-V, hôte `AIGR-202605-01`) |
+| Génération | 2 (UEFI) |
+| RAM / CPU | 4096 Mo, mémoire dynamique désactivée / 2 CPU |
+| Disque | 80 Go VHDX, dans `VMs\Dualboot-DEB-WIN-HV\` |
+| Réseau | Default Switch (NAT d'Hyper-V) |
+| Secure Boot / TPM | Désactivés (voir incident 6) |
+| Système 1 | Windows 11 Professionnel, installé sans clé (non activé, usage de démonstration), nom `WIN11DUALBOOT`, compte local `sonia` |
+| Système 2 | Debian 13.5 (noyau 6.12), hostname `debian-dualboot`, sans environnement de bureau, serveur SSH |
+| Bootloader | GRUB 2.12, avec `os-prober` pour détecter Windows |
+| Accès SSH | `ssh sonia@debian-dualboot.mshome.net` depuis PowerShell |
+| Points de contrôle | `Windows-seul`, `avant-debian`, `dualboot-ok` |
 
-## Notions clés
+### Notions clés
 
 **Le bootloader** : programme lancé par le firmware au démarrage, qui choisit quel système démarrer. Windows a le sien (Windows Boot Manager), Debian a GRUB. Dans un dualboot, GRUB sert de point d'entrée unique car il détecte Windows et l'ajoute à son menu.
 
 **Ordre d'installation** : Windows d'abord, Debian ensuite. L'installeur de Windows ignore les autres systèmes et impose son propre bootloader ; en installant Debian en dernier, GRUB est posé en dernier et propose les deux systèmes.
 
-**BIOS / MBR contre UEFI / GPT** : en BIOS, un seul emplacement de démarrage au début du disque, qu'un système peut écraser. En UEFI, une partition système EFI (ESP) accueille le bootloader de chaque système dans son propre dossier, et le firmware suit un ordre de démarrage enregistré. Windows 11 impose l'UEFI.
+**BIOS / MBR contre UEFI / GPT** : en BIOS, un seul emplacement de démarrage au début du disque, qu'un système peut écraser. En UEFI, une partition système EFI (ESP) accueille le bootloader de chaque système dans son propre dossier, et le firmware lance les entrées de démarrage dans l'ordre enregistré dans la variable `BootOrder`. Windows 11 impose l'UEFI.
 
-**TPM 2.0 et Secure Boot** : exigences de Windows 11. Le TPM est une puce de sécurité qui stocke des clés ; le Secure Boot n'autorise que les bootloaders signés. VirtualBox 7 simule les deux. Debian reste compatible grâce à `shim`, un chargeur signé par Microsoft qui lance ensuite GRUB.
+**TPM 2.0 et Secure Boot** : exigences de Windows 11. Le TPM est une puce de sécurité qui stocke des clés (notamment celles de BitLocker) ; le Secure Boot n'autorise que les bootloaders signés par une autorité présente dans le firmware. Debian reste compatible grâce à `shim`, un chargeur signé par l'autorité "Microsoft UEFI CA" qui lance ensuite GRUB. Dans Hyper-V, le modèle de Secure Boot doit donc être "Autorité de certification UEFI Microsoft" pour démarrer Debian ; le modèle "Microsoft Windows" n'accepte que le chargeur de Windows.
 
-## Préparation
+### Préparation
 
-- ISO : `Windows11_Client_x64_fr-fr_26300_9457.iso` (téléchargement officiel Microsoft) et [À COMPLÉTER : ISO Debian utilisée]
-- Création de la VM avec l'installation automatique (unattended) **désactivée**, pour pouvoir choisir le partitionnement à la main
+- ISO : `Windows11_Client_x64_fr-fr_26300_9457.iso` (téléchargement officiel Microsoft) et `debian-13.5.0-amd64-netinst.iso`
+- Libération de la RAM avant chaque séance : fermeture de Docker Desktop puis `wsl --shutdown` dans PowerShell (voir incident 4)
+- Création de la VM : Génération 2, mémoire dynamique désactivée (nécessaire pour la virtualisation imbriquée de l'étape 4), Default Switch
 
-## Installation de Windows
+### Installation de Windows
 
 - Langue et clavier : Français
 - Clé de produit : "Je n'ai pas de clé de produit"
 - Édition : Windows 11 Professionnel (accès plus simple à un compte local que l'édition Famille)
-- Partitionnement manuel :
+- Compte local `sonia`
+- Partitionnement manuel (55 Go pour Windows, le reste laissé non alloué pour Debian)
+- À la fin de l'installation, Windows a créé de lui-même une partition de récupération de 950 Mo, prise sur la fin de sa partition
+- Point de contrôle `Windows-seul`
+
+### Installation de Debian
+
+- Point de contrôle `avant-debian` créé juste avant, pour pouvoir revenir en arrière si l'installation abîmait Windows
+- Hostname `debian-dualboot` (l'installeur proposait `WIN11DUALBOOT`, le nom annoncé par Windows sur le réseau avec la même carte réseau virtuelle)
+- Mot de passe root laissé vide : le compte root est désactivé et l'utilisateur `sonia` reçoit automatiquement les droits `sudo`
+- Partitionnement : "Assisté - utiliser le plus grand espace disponible", "Tout dans une seule partition". Ce mode n'utilise que l'espace non alloué. Vérification avant validation : seules les nouvelles partitions (n°5, 6 et 7) étaient marquées `f` (à formater), les partitions Windows n'étaient pas touchées
+- Logiciels : serveur SSH et utilitaires usuels, sans environnement de bureau (installation plus rapide avec 4 Go de RAM, la console suffit pour la démonstration)
+
+Partitionnement final du disque (`lsblk -f`) :
 
 | Partition | Taille | Type | Rôle |
 |---|---|---|---|
-| 1 | 200 Mo | Système | Partition système EFI (ESP) |
-| 2 | 16 Mo | MSR | Réservée à Windows |
-| 3 | 55 Go | Principale | Windows 11 |
-| (non alloué) | ~24,8 Go | | Réservé à Debian |
+| sda1 | 209,7 Mo | FAT32 | Partition EFI de Windows (`\EFI\Microsoft\Boot\bootmgfw.efi`) |
+| sda2 | 16,8 Mo | MSR | Réservée à Windows |
+| sda3 | 58,1 Go | BitLocker | Windows 11 (chiffré automatiquement, voir incident 7) |
+| sda4 | 950 Mo | NTFS | Récupération Windows |
+| sda5 | 1 Go | FAT32 | Partition EFI de Debian, montée sur `/boot/efi` (voir incident 8) |
+| sda6 | 24,2 Go | ext4 | Racine `/` de Debian |
+| sda7 | 1,4 Go | swap | Mémoire d'échange de Debian |
 
-- Compte : [À COMPLÉTER : compte local ou autre, et comment]
-- Snapshot `windows-seul` : [À COMPLÉTER]
+### Démonstration du dualboot
 
-## Installation de Debian
+Vérifications depuis Debian (en SSH) :
 
-[À COMPLÉTER : options choisies dans l'installeur, partitionnement de l'espace libre, installation de GRUB]
-
-Partitionnement final du disque :
-
-| Partition | Taille | Type | Rôle |
-|---|---|---|---|
-| [À COMPLÉTER] | | | |
-
-## Démonstration du dualboot
-
-[À COMPLÉTER : menu GRUB visible, démarrage sur Debian, démarrage sur Windows, commandes de vérification]
-
-```
-[À COMPLÉTER : ex. lsblk, efibootmgr, ls /boot/efi/EFI]
+```bash
+lsblk -f                                      # les 7 partitions
+sudo efibootmgr                               # entrées UEFI et ordre de démarrage
+sudo ls /boot/efi/EFI                         # BOOT  debian
+sudo grep -i windows /boot/grub/grub.cfg      # entrée "Windows Boot Manager (on /dev/sda1)"
 ```
 
-- Snapshot `dualboot-ok` : [À COMPLÉTER]
+Extrait de `sudo efibootmgr` :
 
-## Incident bootloader et réparation (incident obligatoire)
-
-**Symptôme** : [À COMPLÉTER]
-
-**Cause** : [À COMPLÉTER]
-
-**Diagnostic** : [À COMPLÉTER]
-
-**Réparation** :
 ```
-[À COMPLÉTER : commandes utilisées]
+BootCurrent: 0005
+BootOrder: 0005,0002,0004,0000,0001
+Boot0002* EFI SCSI Device ... SCSI(0,1)                       # lecteur DVD
+Boot0004* Windows Boot Manager  HD(1,GPT,...)/File(\EFI\Microsoft\Boot\bootmgfw.efi)
+Boot0005* debian                HD(5,GPT,...)/File(\EFI\debian\shimx64.efi)
 ```
 
-**Vérification** : [À COMPLÉTER]
+Lecture : chaque système a son chargeur dans sa propre partition EFI (Windows sur sda1, Debian sur sda5), et `debian` (0005) est en tête de `BootOrder`. Le firmware lance donc `shim`, puis GRUB, qui propose les deux systèmes.
 
-## Problèmes rencontrés et solutions
+Allongement du délai du menu GRUB (voir incident 9) :
 
-**1. Écran noir indéfini au démarrage de l'installeur Windows**
+```bash
+sudo nano /etc/default/grub      # GRUB_TIMEOUT=5 remplacé par GRUB_TIMEOUT=15
+sudo update-grub
+```
+
+Sortie de `update-grub` : deux noyaux Linux trouvés (6.12.86 de l'ISO et 6.12.113 installé par les mises à jour de sécurité), puis `Found Windows Boot Manager on /dev/sda1@/efi/Microsoft/Boot/bootmgfw.efi` (détection par `os-prober`), et ajout de l'entrée `UEFI Firmware Settings`.
+
+`/etc/default/grub` est la "recette" ; `update-grub` regénère le fichier réellement lu au démarrage, `/boot/grub/grub.cfg`.
+
+Menu GRUB obtenu au démarrage :
+- Debian GNU/Linux (par défaut)
+- Advanced options for Debian GNU/Linux
+- Windows Boot Manager (on /dev/sda1)
+- UEFI Firmware Settings
+
+Tests : Debian démarre par défaut ; en choisissant "Windows Boot Manager", Windows démarre normalement jusqu'à l'écran de connexion du compte `sonia`.
+
+- Point de contrôle `dualboot-ok` : créé VM éteinte, après désactivation de BitLocker (voir incident 7)
+
+### Incident bootloader et réparation (incident obligatoire)
+
+**Symptôme** : au démarrage, plus de menu GRUB, la VM démarre directement sur l'écran de connexion de Windows. Debian semble avoir disparu.
+
+**Cause** : Windows Boot Manager est passé devant `debian` dans l'ordre de démarrage UEFI. C'est ce qui arrive après certaines mises à jour de Windows, qui se remettent en tête de `BootOrder`. Le chargeur de Debian n'est ni effacé ni abîmé : il n'est simplement plus appelé en premier.
+
+Incident provoqué volontairement depuis Debian, pour simuler cette mise à jour :
+
+```bash
+sudo efibootmgr -o 0004,0005,0002,0000,0001
+```
+
+**Diagnostic** : dans Hyper-V, Paramètres > Microprogramme, l'ordre de démarrage affiche `bootmgfw.efi` (Windows) au-dessus de `shimx64.efi` (Debian). C'est la même liste que celle de `efibootmgr` : Hyper-V et Debian lisent tous les deux la mémoire du firmware.
+
+**Réparation** (méthode du support de secours) :
+
+1. Réinsertion de l'ISO Debian dans le lecteur DVD (l'installeur l'avait éjectée en fin d'installation, le lecteur affichait "Aucun"), et lecteur DVD placé en tête dans Paramètres > Microprogramme, comme on démarrerait un vrai PC sur une clé USB de secours.
+2. Démarrage sur l'ISO : Advanced options > Graphical rescue mode.
+3. Racine choisie : `/dev/sda6` (la partition ext4 de Debian), puis "Exécuter un shell dans /dev/sda6". On obtient un shell root dans le Debian installé, alors que la machine a démarré sur l'ISO.
+4. Commandes :
+
+```
+efibootmgr
+# EFI variables are not supported on this system.
+mount -t efivarfs efivarfs /sys/firmware/efi/efivars
+efibootmgr
+# BootOrder: 0002,0004,0005,0000,0001
+efibootmgr -o 0005,0002,0004,0000,0001
+exit
+```
+
+Le mode secours n'avait pas monté `/sys/firmware/efi/efivars`, la "fenêtre" vers les variables du firmware. Une fois montée, `efibootmgr` peut lire et réécrire `BootOrder`, remis exactement dans l'état sain d'origine.
+
+5. Redémarrage : "Échec du montage" en revenant au choix de la racine, car sda6 était encore monté sur `/target`. Contournement : "Ne pas utiliser de système de fichiers racine", puis "Redémarrer le système". ISO éjectée (Média > Lecteur de DVD > Éjecter).
+
+**Vérification** : le menu GRUB réapparaît au démarrage, avec Debian et Windows Boot Manager. Depuis Debian, `sudo efibootmgr` affiche `BootCurrent: 0005` et `BootOrder: 0005,0002,0004,0000,0001`.
+
+**Autres réparations possibles** :
+- remonter l'entrée `shimx64.efi` en tête dans Hyper-V > Paramètres > Microprogramme (équivalent du menu de configuration UEFI, touche F2 ou F12 sur un vrai PC) ;
+- dans le mode secours, l'option "Réinstaller le programme de démarrage GRUB" (`grub-install` puis `update-grub`), utile si le chargeur de Debian avait réellement été effacé, et pas seulement déclassé.
+
+### Problèmes rencontrés et solutions
+
+**1. Écran noir indéfini au démarrage de l'installeur Windows (VirtualBox)**
 Symptôme : après "Press any key to boot from CD or DVD", écran noir pendant plus de 20 minutes, alors que la VM consommait du processeur (gestionnaire des tâches).
 Diagnostic : l'infobulle de l'icône du moteur d'exécution (barre d'état de la VM) indique Hyper-V. Windows garde Hyper-V actif (nécessaire à WSL et Docker Desktop sur ce PC), donc VirtualBox ne peut pas utiliser VT-x directement et passe par Hyper-V, beaucoup plus lent. L'installeur tournait, mais sans affichage.
 Solution : contrôleur graphique passé de VBoxSVGA à VMSVGA (Configuration > Affichage), malgré l'avertissement "paramètre invalide" de VirtualBox. L'installeur s'affiche ensuite normalement. Désactiver Hyper-V a été écarté : cela casserait WSL et Docker Desktop, et c'est un PC d'entreprise.
 
-**2. Partition refusée par l'installeur Windows**
+**2. Partition refusée par l'installeur Windows (VirtualBox)**
 Symptôme : "Windows 11 ne peut pas être installé sur le disque 0 partition 3", détail : le lecteur doit avoir au moins 52 Go.
 Cause : le nouvel installeur de Windows 11 vérifie la taille de la partition d'installation (52 Go minimum), en plus des 64 Go exigés pour le disque.
-Solution : suppression de la partition de 50 Go et recréation à 55 Go (56320 Mo). Il reste ~24,8 Go pour Debian.
+Solution : suppression de la partition de 50 Go et recréation à 55 Go (56320 Mo). Il reste ~24,8 Go pour Debian. Même découpage repris ensuite dans Hyper-V.
 
-**3.** [À COMPLÉTER]
+**3. Écran noir permanent après le premier redémarrage (VirtualBox)**
+Symptôme : après la copie des fichiers et le premier redémarrage de l'installation de Windows, écran noir permanent, malgré le passage en VMSVGA.
+Cause : même origine que l'incident 1, VirtualBox en mode Hyper-V est trop lent et instable pour un système aussi lourd que Windows 11.
+Solution : message au formateur pour exposer la situation, qui a validé un changement d'approche à condition de le documenter. Bascule vers Hyper-V, déjà actif sur la machine : l'installation de Windows y est immédiatement fluide.
 
-## Captures
+**4. Mémoire insuffisante au démarrage de la VM Hyper-V**
+Symptôme : refus de démarrer la VM, erreur `0x8007000E` (mémoire insuffisante).
+Cause : 4 Go demandés sans mémoire dynamique, alors que Docker Desktop et la VM de WSL occupaient déjà une grande partie des 16 Go. Fermer la fenêtre de Docker ne suffit pas, il relance la VM WSL.
+Solution : quitter complètement Docker Desktop, puis `wsl --shutdown` dans PowerShell. Conséquence : le dépôt Git étant dans WSL, pas de push pendant les séances Hyper-V (notes temporaires dans le Bloc-notes).
 
-- [ ] Réglages Système de la VM (UEFI, TPM 2.0, Secure Boot)
-- [ ] Écran des partitions avant installation de Windows
-- [ ] Fin d'installation de Windows
-- [ ] Partitionnement dans l'installeur Debian
+**5. "SCSI DVD : The boot loader failed"**
+Symptôme : au premier démarrage, la VM affiche que le démarrage sur le lecteur DVD a échoué et passe aux entrées suivantes.
+Cause : le message "Press any key to boot from CD or DVD" n'attend que quelques secondes ; sans appui sur une touche, le chargeur de l'ISO abandonne.
+Solution : redémarrer la VM et appuyer immédiatement sur une touche dans la fenêtre de connexion. Lecture de l'ordre de démarrage dans Paramètres > Microprogramme pour comprendre l'enchaînement des entrées.
+
+**6. Modèle de Secure Boot verrouillé**
+Symptôme : impossible de passer le modèle de Secure Boot de "Microsoft Windows" à "Autorité de certification UEFI Microsoft". Message : "Nous ne pouvons pas modifier la propriété d'ID de modèle de démarrage sécurisé après que le module de plateforme sécurisée (TPM) virtuel a été initialisé." Le refus persiste même après avoir retiré le TPM.
+Cause : la VM avait été créée avec le modèle par défaut "Microsoft Windows" et le TPM activé. Le premier démarrage de Windows a initialisé le TPM, ce qui fige le modèle. Or ce modèle n'accepte que le chargeur de Windows : `shim` (Debian) serait refusé.
+Solution : garder l'installation de Windows et désactiver complètement le Secure Boot (propriété différente, acceptée par Hyper-V), TPM retiré. Preuve au démarrage : barre rouge avec cadenas ouvert au-dessus du logo Hyper-V. Compromis acceptable en laboratoire ; la bonne pratique est de choisir "Autorité de certification UEFI Microsoft" dès la création de la VM, avant le tout premier démarrage.
+
+**7. BitLocker activé automatiquement par Windows 11**
+Symptôme : `lsblk -f` sous Debian affiche la partition Windows (sda3) en type `BitLocker`.
+Diagnostic : dans Windows, Paramètres > Confidentialité et sécurité > Chiffrement de l'appareil : chiffrement "Activé", avec le message "Connectez-vous avec votre compte Microsoft pour terminer le chiffrement". Avec un compte local, la clé n'est pas protégée (laissée en clair en attendant un compte Microsoft) : c'est pour cela que Windows a démarré sans demander de clé de récupération malgré le retrait du TPM. La commande `manage-bde -status C:` n'a pas pu être utilisée faute de droits administrateur effectifs sur le compte `sonia`.
+Solution : désactivation du chiffrement de l'appareil avant de provoquer l'incident bootloader, pour éviter tout risque d'écran de récupération BitLocker. Ne surtout pas cliquer "Se connecter" sur cette page, ce qui activerait réellement la protection. En production, il faudrait sauvegarder la clé de récupération avant de toucher au chargeur de démarrage.
+
+**8. Debian crée sa propre partition EFI**
+Symptôme : au partitionnement assisté, l'installeur prévoit une nouvelle partition EFI de 1 Go (sda5) au lieu de réutiliser celle de Windows (sda1, 209,7 Mo).
+Cause probable : l'installeur n'a pas reconnu sda1 comme partition EFI réutilisable (taille réduite ou type non identifié).
+Solution : choix assumé de garder deux partitions EFI, une par système. Le firmware UEFI démarre sans problème depuis deux partitions EFI (chaque entrée de démarrage pointe vers sa partition) et `os-prober` trouve quand même Windows. Forcer la réutilisation de sda1 à la main risquait de la reformater, ce qui aurait effacé le chargeur de Windows. Microsoft déconseille ce montage en production.
+
+**9. Menu GRUB invisible**
+Symptôme : après le redémarrage, Debian démarre directement, sans que le menu GRUB soit visible.
+Cause : GRUB n'attend que 5 secondes (`GRUB_TIMEOUT=5`), et la fenêtre de connexion d'Hyper-V met quelques secondes à se reconnecter après un redémarrage. Le menu passe avant d'être affiché.
+Solution : `GRUB_TIMEOUT=15` dans `/etc/default/grub`, puis `sudo update-grub`. Plus confortable aussi pour la démonstration.
+
+**10. Adresse IP de la VM changée au redémarrage**
+Symptôme : après un redémarrage de Debian, `ssh sonia@172.20.168.27` ne répond plus ; `ip -4 a` montre une nouvelle adresse (`172.20.173.134`).
+Cause : le Default Switch d'Hyper-V attribue les adresses par DHCP sans les garantir d'un démarrage à l'autre.
+Solution : utiliser le nom DNS fourni par le Default Switch, qui suit l'adresse : `ssh sonia@debian-dualboot.mshome.net`.
+
+### Captures
+
+- [ ] VirtualBox : réglages Système de la VM (UEFI, TPM 2.0, Secure Boot) et écrans noirs (incidents 1 à 3)
+- [ ] Hyper-V : erreur du modèle de Secure Boot verrouillé et page Sécurité avec Secure Boot désactivé
+- [ ] Hyper-V : barre rouge avec cadenas ouvert au démarrage
+- [ ] Partitionnement dans l'installeur Debian (partitions Windows sans `f`)
+- [ ] `lsblk -f`, `sudo efibootmgr`, `sudo ls /boot/efi/EFI`, `grep` de l'entrée Windows dans `grub.cfg`
+- [ ] Sortie de `update-grub` (os-prober trouve Windows)
 - [ ] Menu GRUB avec les deux systèmes
-- [ ] Debian démarrée
 - [ ] Windows démarré depuis GRUB
-- [ ] Incident : démarrage direct sur Windows sans menu GRUB
-- [ ] Réparation
-- [ ] Menu GRUB de retour
+- [ ] Chiffrement de l'appareil avant et après désactivation
+- [ ] Arbre des points de contrôle (`dualboot-ok`)
+- [ ] Incident : `efibootmgr -o 0004,...`, démarrage direct sur Windows, Microprogramme avec `bootmgfw.efi` en tête
+- [ ] Réparation : Advanced options > Graphical rescue mode, shell sur sda6, `mount -t efivarfs` et `efibootmgr -o 0005,...`
+- [ ] Menu GRUB de retour et `efibootmgr` final (`BootCurrent: 0005`)
