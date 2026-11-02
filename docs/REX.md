@@ -826,3 +826,285 @@ Solution : utiliser le nom DNS fourni par le Default Switch, qui suit l'adresse 
 - [ ] Incident : `efibootmgr -o 0004,...`, démarrage direct sur Windows, Microprogramme avec `bootmgfw.efi` en tête
 - [ ] Réparation : Advanced options > Graphical rescue mode, shell sur sda6, `mount -t efivarfs` et `efibootmgr -o 0005,...`
 - [ ] Menu GRUB de retour et `efibootmgr` final (`BootCurrent: 0005`)
+
+## Étape 4 : Proxmox en VM (virtualisation imbriquée)
+
+### Démarche
+
+Comme pour le dualboot, l'étape est réalisée sous **Hyper-V**, l'hyperviseur déjà actif en permanence sur ce PC (WSL, Docker Desktop, sécurité basée sur la virtualisation). VirtualBox n'est pas utilisable ici : il tourne lui-même à travers Hyper-V et ne peut pas transmettre les instructions de virtualisation à ses VMs. Ce choix a été validé par le formateur, à condition d'être justifié dans ce REX.
+
+Principe de la **virtualisation imbriquée (nested)**, comme des poupées russes :
+- le PC (Windows 11 + Hyper-V) ;
+- dedans, la VM `Proxmox-HV`, qui est elle-même un hyperviseur ;
+- dedans encore, une VM (`vm-alpine`) et un conteneur LXC (`ct-debian`), créés par Proxmox.
+
+Par défaut, Hyper-V ne transmet pas les instructions de virtualisation du processeur (VT-x) à ses VMs : il faut l'activer explicitement pour la VM Proxmox.
+
+**Contraintes de la machine** : 16 Go de RAM, mais seulement environ 4 Go libres une fois Docker Desktop et WSL arrêtés (logiciels d'entreprise, navigateur, VPN). Tout a donc été dimensionné au plus juste (voir incident 8).
+
+### Fiche de la VM Proxmox
+
+| Élément | Valeur |
+|---|---|
+| Nom | `Proxmox-HV` |
+| Hyperviseur | Hyper-V (hôte `AIGR-202605-01`) |
+| Génération | 1 (BIOS), voir incident 1 |
+| RAM / CPU | 3072 Mo, mémoire dynamique désactivée (obligatoire pour le nested) / 2 CPU |
+| Disque | 32 Go VHDX dynamique, dans `VMs\Proxmox-HV\` |
+| Réseau | Switch interne `NAT-Proxmox` (192.168.100.0/24) |
+| Système | Proxmox VE 9.2 (basé sur Debian 13), noyau `7.0.2-6-pve` |
+| ISO | `proxmox-ve_9.2-1.iso` (amd64) |
+| Hostname / IP | `pve.lab.local` / `192.168.100.10/24` |
+| Interface web | `https://192.168.100.10:8006` (utilisateur `root`, Linux PAM) |
+| Nested | `ExposeVirtualizationExtensions = True`, `MacAddressSpoofing = On` |
+| Point de contrôle Hyper-V | `proxmox-ok` |
+
+### Préparation
+
+**Vérification de l'ISO**
+
+ISO téléchargée sur le site officiel de Proxmox, version **amd64** (et non ARM64, réservée aux processeurs ARM : ce PC a un processeur Intel x86_64). Intégrité vérifiée en comparant l'empreinte SHA256 à celle publiée sur le site :
+
+```powershell
+Get-FileHash "C:\Users\s.montchon\Downloads\ETNA\TIC-VRT3\ISO\proxmox-ve_9.2-1.iso"
+# SHA256 4E88FE416DF9B527624A175F24C9AA07C714D3332AFB1EE3DBF3879573EF2C6C : identique au site
+```
+
+**Réseau dédié à adresse fixe**
+
+Proxmox est un serveur : il a besoin d'une IP fixe, utilisée ensuite dans le navigateur. Le Default Switch d'Hyper-V change de plage d'adresses (constaté à l'étape 3 : `172.20.168.x` puis `172.20.173.x`), ce qui rendrait Proxmox injoignable du jour au lendemain. Création d'un switch interne avec une plage fixe et un NAT vers Internet (PowerShell administrateur) :
+
+```powershell
+Get-NetNat                     # vide : aucun NAT existant, pas de conflit
+New-VMSwitch -SwitchName "NAT-Proxmox" -SwitchType Internal
+New-NetIPAddress -IPAddress 192.168.100.1 -PrefixLength 24 -InterfaceAlias "vEthernet (NAT-Proxmox)"
+New-NetNat -Name "NAT-Proxmox" -InternalIPInterfaceAddressPrefix 192.168.100.0/24
+```
+
+- `New-VMSwitch` : réseau virtuel interne reliant le PC et les VMs, sans toucher à la carte Wi-Fi.
+- `New-NetIPAddress` : le PC prend l'adresse `192.168.100.1` sur ce réseau et sert de passerelle.
+- `New-NetNat` : traduction des adresses `192.168.100.x` vers Internet, comme une box.
+
+Ce réseau n'a pas de serveur DHCP : toutes les adresses sont fixes.
+
+| Machine | Adresse |
+|---|---|
+| PC hôte (passerelle) | 192.168.100.1 |
+| Proxmox (`pve`) | 192.168.100.10 |
+| VM `vm-alpine` | 192.168.100.20 |
+| Conteneur `ct-debian` | 192.168.100.30 |
+| DNS | 1.1.1.1 (le NAT Windows ne fait pas office de serveur DNS) |
+
+### Création de la VM et activation du nested
+
+VM créée dans le Gestionnaire Hyper-V (Génération 1, 3072 Mo sans mémoire dynamique, réseau `NAT-Proxmox`, disque 32 Go), puis, VM éteinte, en PowerShell administrateur :
+
+```powershell
+Set-VMProcessor -VMName "Proxmox-HV" -ExposeVirtualizationExtensions $true
+Get-VMNetworkAdapter -VMName "Proxmox-HV" | Set-VMNetworkAdapter -MacAddressSpoofing On
+Set-VMProcessor -VMName "Proxmox-HV" -Count 2
+Get-VMProcessor -VMName "Proxmox-HV" | Select-Object ExposeVirtualizationExtensions, Count
+# True    2
+```
+
+- `ExposeVirtualizationExtensions` : Hyper-V transmet VT-x à la VM, qui peut alors virtualiser à son tour. Ce réglage n'existe pas dans l'interface graphique, uniquement en PowerShell.
+- `MacAddressSpoofing` : par sécurité, le switch Hyper-V ne laisse passer que l'adresse MAC qu'il a attribuée à la VM. Or la VM et le conteneur créés dans Proxmox ont leurs propres adresses MAC : sans cette option, leurs paquets seraient rejetés et ils n'auraient pas de réseau.
+
+### Installation de Proxmox
+
+Installeur **Terminal UI** (voir incident 5), réponses :
+
+| Écran | Valeur |
+|---|---|
+| Disque cible | `/dev/sda` (32 Go), ext4 |
+| Pays / fuseau / clavier | France / Europe/Paris / French |
+| E-mail administrateur | `sonia@lab.local` |
+| Interface de gestion | `nic0` (Proxmox 9 donne des noms fixes aux cartes réseau) |
+| Hostname | `pve.lab.local` |
+| IP / passerelle / DNS | `192.168.100.10/24` / `192.168.100.1` / `1.1.1.1` |
+
+Après installation et retrait de l'ISO (voir incident 6), la console affiche `pve login:` et l'adresse de l'interface web.
+
+**Interface web** : `https://192.168.100.10:8006`. Le navigateur affiche un avertissement, car Proxmox utilise un certificat auto-signé (normal en laboratoire). Connexion en `root`, domaine "Linux PAM standard authentication". Le message "No valid subscription" est normal : l'abonnement ne concerne que le support professionnel, Proxmox est entièrement utilisable sans.
+
+### Vérifications
+
+Dans le Shell du nœud `pve` :
+
+```bash
+ping -c 3 1.1.1.1                # 0 % de perte : accès Internet par le NAT
+ping -c 3 download.proxmox.com   # nom résolu en 51.91.38.34 : DNS fonctionnel
+ls -l /dev/kvm                   # crw-rw---- 1 root kvm 10, 232 ... /dev/kvm
+```
+
+La présence de `/dev/kvm` prouve que Proxmox a accès aux instructions de virtualisation du processeur, transmises par Hyper-V : le nested est opérationnel.
+
+**Dépôts de mises à jour** (voir incident 7) : dans pve > Mises à jour > Dépôts, désactivation des dépôts `enterprise.proxmox.com` (réservés aux abonnés) et ajout du dépôt **No-Subscription**. Le rafraîchissement (`apt-get update`) se termine ensuite en `TASK OK`.
+
+### Conteneur LXC `ct-debian`
+
+**VM contre conteneur** : une VM émule une machine complète, avec son propre noyau (une maison individuelle, avec ses propres fondations). Un conteneur LXC partage le noyau de l'hôte (un appartement dans un immeuble) : il est bien plus léger et démarre en quelques secondes, mais ne peut faire tourner que du Linux. LXC repose sur les mêmes mécanismes du noyau que Docker, mais fait tourner un système complet, là où Docker fait tourner une seule application par conteneur (voir étape 5).
+
+**Modèle** : stockage local > Modèles CT > Modèles > `debian-13-standard_13.6-1_amd64.tar.zst` (124 Mo), téléchargé par Proxmox avec vérification de la somme de contrôle (`checksum verified`, `TASK OK`).
+
+**Création** (bouton "Créer un conteneur"), récapitulatif :
+
+| Paramètre | Valeur |
+|---|---|
+| CT ID / hostname | `100` / `ct-debian` |
+| Type | Non privilégié (`unprivileged=1`) |
+| Modèle | `debian-13-standard_13.6-1` |
+| Disque | `local-lvm`, 4 Go |
+| CPU / RAM / swap | 1 cœur / 256 Mo / 256 Mo |
+| Réseau | `eth0` sur le pont `vmbr0`, `192.168.100.30/24`, passerelle `192.168.100.1` |
+| DNS | `1.1.1.1` |
+| Fonctionnalités | `nesting=1` (voir incident 10) |
+
+- **Non privilégié** : le root du conteneur n'est pas le vrai root de Proxmox. En cas de compromission, l'attaquant reste enfermé dans le conteneur. C'est le réglage recommandé.
+- **vmbr0** : pont réseau (switch virtuel) de Proxmox, relié à sa carte `nic0`, donc au réseau `NAT-Proxmox`.
+
+**Tests** (Console du conteneur) :
+
+```bash
+hostname          # ct-debian
+ip -4 a           # eth0 : 192.168.100.30/24
+ping -c 3 1.1.1.1 # 0 % de perte
+uname -r          # 7.0.2-6-pve
+```
+
+`uname -r` affiche le noyau **de Proxmox** (suffixe `-pve`, identique à celui du nœud), et non un noyau Debian 13 classique (`6.12...`) : c'est la preuve qu'un conteneur n'a pas son propre noyau.
+
+### VM `vm-alpine`
+
+**ISO** : `alpine-standard-3.24.1-x86_64.iso` (la même qu'à l'étape 2), téléversée dans stockage local > Images ISO.
+
+**Création** (bouton "Créer une VM") :
+
+| Paramètre | Valeur |
+|---|---|
+| VM ID / nom | `101` / `vm-alpine` |
+| Système | Linux 6.x, ISO Alpine, réglages système par défaut |
+| Disque | `local-lvm`, 4 Go |
+| CPU / RAM | 1 cœur / 512 Mo |
+| Réseau | VirtIO sur le pont `vmbr0` |
+
+Contrairement au conteneur, l'assistant fait choisir un type de système, un BIOS, un contrôleur de disque et une carte réseau virtuelle : Proxmox fabrique un ordinateur complet, d'où le poids plus important d'une VM.
+
+Le démarrage de la VM est la preuve finale du nested : une VM (Alpine) tourne dans une VM (Proxmox), elle-même dans Hyper-V.
+
+**Installation** avec `setup-alpine` (mode `sys` sur `sda`) : hostname `vmalpine` (voir incident 11), `eth0` en statique `192.168.100.20/24`, passerelle `192.168.100.1`, DNS `1.1.1.1`, fuseau Europe/Paris, `chrony`, `openssh`, pas d'utilisateur supplémentaire. Redémarrage sur le disque (Proxmox démarre en priorité sur le disque).
+
+**Tests** (Console de la VM) :
+
+```
+hostname               # vmalpine
+ip -4 a                # eth0 : 192.168.100.20/24
+ping -c 3 1.1.1.1      # 0 % de perte
+ping -c 3 192.168.100.30   # la VM joint le conteneur
+uname -r               # 6.18.60-0-lts
+```
+
+| | Conteneur `ct-debian` | VM `vm-alpine` |
+|---|---|---|
+| `uname -r` | `7.0.2-6-pve` (noyau de Proxmox) | `6.18.60-0-lts` (noyau d'Alpine) |
+| Noyau | partagé avec l'hôte | propre à la VM |
+| RAM allouée | 256 Mo | 512 Mo |
+
+### Snapshot et rollback
+
+Démonstration sur le conteneur `ct-debian` (plus rapide et plus léger) :
+
+1. Conteneur 100 > Instantanés > **Prendre un instantané** : `avant-test`, "État propre avant le test de rollback".
+2. Dans la Console, création d'un fichier témoin :
+   ```bash
+   touch /root/fichier-test-avant-rollback.txt
+   ls /root        # le fichier apparaît
+   ```
+3. Instantanés > `avant-test` > **Retour en arrière** (rollback), confirmé. Le conteneur est arrêté puis redémarré ; tâche visible dans "Historique des tâches" avec le statut `TASK OK`.
+4. Vérification :
+   ```bash
+   ls /root        # vide : le fichier a disparu
+   ```
+
+Le conteneur est revenu exactement à l'état de l'instantané.
+
+### Arrêt et point de contrôle
+
+Arrêt propre depuis l'interface web (nœud `pve` > Arrêter : Proxmox éteint d'abord la VM et le conteneur), puis point de contrôle Hyper-V `proxmox-ok` sur la VM éteinte, pour pouvoir retrouver cet état le jour de la soutenance.
+
+### Problèmes rencontrés et solutions
+
+**1. `no device with valid ISO found` en Génération 2**
+Symptôme : première VM créée en Génération 2 (UEFI, Secure Boot avec le modèle "Autorité de certification UEFI Microsoft", choisi dès la création suite à l'incident 6 de l'étape 3). Le démarrage UEFI et le Secure Boot passent (`EFI boot mode detected`), mais l'installeur cherche l'ISO 8 fois puis abandonne : `no device with valid ISO found, please check your installation medium`.
+Cause probable : en Génération 2, le lecteur DVD est branché sur un contrôleur SCSI virtuel propre à Hyper-V, qui demande un pilote (`hv_storvsc`) que le petit système de démarrage de l'installeur ne charge pas à temps. Le lecteur reste invisible.
+Solution : VM supprimée et recréée en **Génération 1**, où le lecteur DVD est sur un contrôleur IDE classique. L'installeur trouve alors l'ISO (`testing device '/dev/sr0' for ISO`, `found Proxmox VE ISO`). Le nested fonctionne aussi en Génération 1 ; seul le Secure Boot (propre à la Génération 2) est perdu, ce qui est acceptable en laboratoire.
+
+**2. "Le fichier existe (0x80070050)" à la recréation de la VM**
+Symptôme : l'assistant refuse de créer le disque `Proxmox-HV.vhdx`.
+Cause : Hyper-V ne supprime pas les disques avec la VM, et le dossier de l'ancienne VM n'avait pas été entièrement effacé. Hyper-V refuse d'écraser un disque existant.
+Solution : réutilisation de l'ancien disque, encore vide, avec l'option "Utiliser un disque dur virtuel existant".
+
+**3. Six processeurs au lieu de deux**
+Symptôme : la vérification `Get-VMProcessor` affiche `Count : 6`.
+Solution : `Set-VMProcessor -VMName "Proxmox-HV" -Count 2`, VM éteinte, puis nouvelle vérification (`True`, `2`).
+
+**4. "Boot failure" au premier démarrage**
+Symptôme : `Boot failure. Reboot and select proper boot device or insert boot media`.
+Cause : avec l'option "disque existant", l'assistant n'a pas inséré l'ISO dans le lecteur DVD. Le BIOS n'a trouvé aucun support démarrable (disque vide, lecteur vide).
+Solution : Paramètres > Contrôleur IDE 1 > Lecteur de DVD > Fichier image, ISO Proxmox, et CD en tête de l'ordre de démarrage du BIOS.
+
+**5. Plantage de l'installeur graphique**
+Symptôme : après `found Proxmox VE ISO`, `Starting the installer GUI`, puis `Installation aborted - unable to continue` et un shell `root@proxmox:/#`.
+Cause : l'affichage virtuel d'Hyper-V en Génération 1 n'est pas compatible avec l'interface graphique de l'installeur.
+Solution : `exit` pour redémarrer, puis choix de **Install Proxmox VE (Terminal UI)** : mêmes écrans, en mode texte. Le message `No DHCPOFFERS received` affiché au démarrage est normal (pas de DHCP sur `NAT-Proxmox`, IP saisie à la main).
+
+**6. Redémarrage sur l'installeur après l'installation**
+Symptôme : après l'installation et le redémarrage automatique, retour sur le menu de l'installeur Proxmox.
+Cause : le CD est en tête de l'ordre de démarrage du BIOS et l'ISO était toujours dans le lecteur.
+Solution : Média > Lecteur de DVD > Éjecter, puis Action > Réinitialiser. Le BIOS démarre alors sur le disque (`pve login:`).
+
+**7. Erreur de mise à jour `apt-get update`**
+Symptôme : tâche "Mettre à jour la base de données des paquets" en erreur dans le tableau de bord.
+Diagnostic : réseau vérifié d'abord (`ping 1.1.1.1` et `ping download.proxmox.com` OK), donc la cause n'est ni le NAT ni le DNS.
+Cause : Proxmox est configuré par défaut avec le dépôt Enterprise, qui refuse les machines sans abonnement.
+Solution : désactivation des dépôts Enterprise et ajout du dépôt No-Subscription (mêmes paquets, moins testés, adaptés au laboratoire). `apt-get update` : `TASK OK`.
+
+**8. RAM limitée sur l'hôte**
+Constat : environ 4 Go libres sur le PC après arrêt de Docker Desktop et WSL, alors que Proxmox recommande davantage. Donner 4 Go à la VM aurait saturé le PC.
+Solution : VM Proxmox à 3 Go, VM Alpine à 512 Mo, conteneur à 256 Mo. Suffisant pour une démonstration, insuffisant pour un vrai usage.
+
+**9. Fausse manipulation : "Supprimer le serveur" dans le Gestionnaire Hyper-V**
+Symptôme : l'hôte `AIGR-202605-01` et toutes ses VMs disparaissent de la console.
+Cause : l'action "Supprimer le serveur" (section de l'hôte, et non de la VM) retire seulement la connexion de la console à l'hôte. Aucune VM n'est supprimée.
+Solution : clic droit sur "Gestionnaire Hyper-V" > Se connecter au serveur > Ordinateur local.
+
+**10. Avertissement `Systemd 257 detected. You may need to enable nesting`**
+Symptôme : `TASK WARNINGS: 1` à la création du conteneur.
+Cause : Debian 13 utilise une version récente de systemd qui, dans un conteneur non privilégié, a besoin de l'option d'imbrication pour que certains services démarrent correctement.
+Solution : conteneur 100 > Options > Fonctionnalités > **Imbrication** cochée (`nesting=1`), puis redémarrage du conteneur.
+
+**11. Tiret impossible à taper dans la console web**
+Symptôme : impossible de saisir `vm-alpine` comme hostname pendant `setup-alpine`.
+Cause : la console web de Proxmox (noVNC) traduit mal certaines touches d'un clavier AZERTY.
+Solution : hostname `vmalpine`. Le nom de la VM dans Proxmox reste `vm-alpine`.
+
+### Captures
+
+- [ ] `Get-FileHash` de l'ISO
+- [ ] Création du switch, de l'adresse et du NAT (PowerShell)
+- [ ] Résumé de création de la VM Hyper-V
+- [ ] `Get-VMProcessor` : `True` et `2`
+- [ ] Erreur `no device with valid ISO found` (Génération 2)
+- [ ] Erreur `Installation aborted` (installeur graphique)
+- [ ] Résumé de l'installeur Terminal UI
+- [ ] Écran `pve login:` avec l'adresse de l'interface web
+- [ ] Tableau de bord de l'interface web
+- [ ] Pings et `ls -l /dev/kvm` dans le Shell de pve
+- [ ] Dépôts et `apt-get update` en `TASK OK`
+- [ ] Téléchargement du modèle Debian 13 (`checksum verified`)
+- [ ] Confirmation de création du conteneur et option Imbrication
+- [ ] Tests du conteneur (`hostname`, `ip -4 a`, `ping`, `uname -r`)
+- [ ] Confirmation de création de la VM Alpine et premier démarrage
+- [ ] Tests de la VM (`hostname`, `ip -4 a`, `ping`, `uname -r`)
+- [ ] Instantané, fichier témoin, tâche de retour en arrière, `ls` après rollback
+- [ ] Point de contrôle Hyper-V `proxmox-ok`
