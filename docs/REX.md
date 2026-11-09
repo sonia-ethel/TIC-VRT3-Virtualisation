@@ -1108,3 +1108,303 @@ Solution : hostname `vmalpine`. Le nom de la VM dans Proxmox reste `vm-alpine`.
 - [ ] Tests de la VM (`hostname`, `ip -4 a`, `ping`, `uname -r`)
 - [ ] Instantané, fichier témoin, tâche de retour en arrière, `ls` après rollback
 - [ ] Point de contrôle Hyper-V `proxmox-ok`
+
+
+## Étape 5 : Docker et Docker Compose
+
+### Démarche
+
+Objectif : sur une VM Linux, déployer une application composée d'un **service web** et d'une **base de données**, décrite par un `Dockerfile` et un `docker-compose.yml`, et prouver qu'elle répond en HTTP.
+
+**Choix de la VM : Debian-UNIX1** (VirtualBox, étape 1), plutôt que Docker Desktop de Windows ou la Debian du dualboot :
+- le sujet demande Docker **dans une VM Linux**, installé et configuré à la main ;
+- la VM est déjà prête (sudo, SSH sur le port 2222) et son IP Host-Only est fixe (`192.168.56.10`), ce qui simplifie la démonstration depuis le navigateur Windows ;
+- contrairement aux VMs Hyper-V, elle peut tourner en même temps que WSL (où se trouve le dépôt Git), ce qui permet de documenter au fil de l'eau.
+
+**Application** : une page web qui compte les visites. Le compteur est stocké dans PostgreSQL, pas dans Python : chaque visite écrit une ligne en base. Le compteur qui augmente prouve donc que le service web communique avec la base, et sa valeur après recréation des conteneurs prouve la persistance des données.
+
+### Fiche technique
+
+| Élément | Valeur |
+|---|---|
+| VM | Debian-UNIX1, Debian 13.6 (trixie), RAM passée de 1 Go à 2 Go (voir incident 1) |
+| Docker | Docker Engine 29.9.3, Docker Compose v5.7.0 (dépôt officiel Docker) |
+| Service web | Python 3.13, Flask 3.1.3, servi par gunicorn 26.2.0 (2 workers), port 5000 dans le conteneur |
+| Base de données | PostgreSQL 17 (`postgres:17-alpine`) |
+| Persistance | Volume nommé `etape5_donnees-db` monté sur `/var/lib/postgresql/data` |
+| Réseau | Réseau Compose `etape5_default`, la base est jointe par son nom de service `db` |
+| Accès | `http://192.168.56.10:8080` depuis Windows, `http://localhost:8080` depuis la VM |
+| Fichiers | `containers/etape5/` dans ce dépôt |
+| Instantané VirtualBox | `docker-ok` |
+
+### Notions clés
+
+| Notion | Définition |
+|---|---|
+| Image | Modèle figé, en lecture seule, construit couche par couche |
+| Conteneur | Une image en cours d'exécution, isolée, jetable |
+| Dockerfile | La recette qui construit **une** image |
+| docker-compose.yml | Le plan qui lance **plusieurs** conteneurs ensemble, avec leur réseau et leurs volumes |
+| Volume | Espace de stockage géré par Docker, indépendant du cycle de vie des conteneurs |
+
+Docker repose sur les mêmes mécanismes du noyau Linux que les conteneurs LXC de l'étape 4 (le conteneur partage le noyau de l'hôte), mais avec un usage différent : un conteneur LXC fait tourner un système complet, un conteneur Docker fait tourner **une seule application**. Ici, un conteneur pour le web, un autre pour la base.
+
+### Installation de Docker
+
+Installation depuis le **dépôt officiel Docker** plutôt que le paquet `docker.io` de Debian, pour disposer d'une version à jour et du plugin `docker compose` (v2). Le dépôt est signé par une clé : apt vérifie que les paquets viennent bien de Docker et n'ont pas été modifiés.
+
+```bash
+sudo apt update
+sudo apt install -y ca-certificates curl
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+
+sudo tee /etc/apt/sources.list.d/docker.sources <<EOF
+Types: deb
+URIs: https://download.docker.com/linux/debian
+Suites: $(. /etc/os-release && echo "$VERSION_CODENAME")
+Components: stable
+Signed-By: /etc/apt/keyrings/docker.asc
+EOF
+
+sudo apt update
+sudo apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+sudo usermod -aG docker sonia     # utiliser docker sans sudo (prise en compte à la reconnexion)
+```
+
+Remarque de sécurité : être membre du groupe `docker` équivaut presque à être root, car Docker peut monter n'importe quel dossier de la machine dans un conteneur. Acceptable pour un laboratoire, à éviter sur un serveur partagé.
+
+Vérification :
+
+```bash
+docker --version          # Docker version 29.9.3
+docker compose version    # Docker Compose version v5.7.0
+docker run hello-world    # Hello from Docker!
+```
+
+`hello-world` décrit lui-même le circuit : le client contacte le démon Docker, qui télécharge l'image depuis Docker Hub, crée un conteneur et renvoie sa sortie.
+
+### Les fichiers
+
+Arborescence (`containers/etape5/`) :
+
+```
+etape5/
+├── app.py               # l'application Flask
+├── requirements.txt     # dépendances Python, versions figées
+├── Dockerfile           # construction de l'image du service web
+├── docker-compose.yml   # web + base de données, réseau et volume
+├── .env.example         # modèle des variables (sans le vrai mot de passe)
+└── .gitignore           # exclut le vrai .env du dépôt
+```
+
+**app.py** : à chaque visite de `/`, l'application crée la table `visites` si elle n'existe pas, ajoute une ligne, puis affiche le nombre total de lignes et le nom du conteneur qui a servi la page. La route `/health` renvoie `OK` sans toucher à la base (page de contrôle pour la supervision). Les paramètres de connexion viennent des variables d'environnement, pas du code.
+
+**requirements.txt** : seuls `flask`, `gunicorn` et `psycopg[binary]` ont été demandés. Les versions, dépendances comprises, ont ensuite été figées à partir de l'image elle-même, pour que l'image reconstruite le jour de la soutenance soit identique :
+
+```bash
+docker run --rm etape5-web pip freeze > requirements.txt
+```
+
+| Paquet | Rôle |
+|---|---|
+| Flask | Framework web : associe chaque adresse (`/`, `/health`) à une fonction |
+| gunicorn | Serveur web de production (le serveur intégré de Flask est réservé au développement) |
+| psycopg, psycopg-binary | Pilote PostgreSQL pour Python, version précompilée |
+| Werkzeug | Couche HTTP sous Flask (lecture des requêtes, fabrication des réponses) |
+| Jinja2, MarkupSafe | Gabarits HTML et échappement des caractères spéciaux (protection XSS) |
+| itsdangerous | Signature des données (cookies de session) |
+| click, blinker | Ligne de commande `flask` et système de signaux internes |
+
+**Dockerfile** :
+
+```dockerfile
+FROM python:3.13-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY app.py .
+RUN useradd --create-home appuser
+USER appuser
+EXPOSE 5000
+CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "2", "app:app"]
+```
+
+Choix :
+- **`requirements.txt` copié avant `app.py`** : chaque instruction crée une couche, et Docker réutilise les couches inchangées. Une modification de `app.py` seule ne refait pas le `pip install`, l'étape la plus longue.
+- **`python:3.13-slim`** : image officielle allégée.
+- **`USER appuser`** : l'application ne tourne pas en root dans le conteneur. Une faille dans l'appli ne donne qu'un utilisateur sans privilège.
+- **`0.0.0.0`** : gunicorn écoute sur toutes les interfaces du conteneur ; avec `127.0.0.1`, il ne serait joignable que de l'intérieur du conteneur.
+
+Image obtenue : `etape5-web`, 228 Mo sur disque (54,7 Mo compressés), l'essentiel venant de l'image de base Python.
+
+**docker-compose.yml** :
+
+```yaml
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - donnees-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  web:
+    build: .
+    image: etape5-web
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DB_HOST: db
+    ports:
+      - "8080:5000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  donnees-db:
+```
+
+| Élément | Rôle |
+|---|---|
+| `postgres:17-alpine` | Image officielle PostgreSQL, version figée, base Alpine légère |
+| `env_file: .env` | Nom de la base, utilisateur et mot de passe hors du fichier Compose ; le vrai `.env` n'est pas versionné (`.gitignore`), seul `.env.example` l'est |
+| `volumes: donnees-db` | Les données de la base vivent dans un volume nommé, hors du conteneur |
+| `healthcheck` (`pg_isready`) | Docker vérifie toutes les 5 s que PostgreSQL accepte réellement des connexions ; `$$` transmet le `$` au conteneur au lieu de le faire remplacer par Compose |
+| `depends_on: service_healthy` | Le web ne démarre qu'une fois la base **prête**, pas seulement lancée |
+| `DB_HOST: db` | Compose crée un réseau privé avec un DNS interne : le web joint la base par son nom de service |
+| `ports: "8080:5000"` | Seul le web est publié (port 8080 de la VM vers 5000 du conteneur) ; la base n'a aucun port publié et reste invisible hors de Docker |
+| `restart: unless-stopped` | Redémarrage automatique après un plantage ou un redémarrage de la VM |
+
+### Lancement
+
+```bash
+cd ~/etape5
+docker compose up -d --build
+docker compose ps
+```
+
+```
+✔ Network etape5_default   Created
+✔ Volume etape5_donnees-db Created
+✔ Container etape5-db-1    Healthy    6.2s
+✔ Container etape5-web-1   Started    6.3s
+
+NAME           IMAGE                STATUS                    PORTS
+etape5-db-1    postgres:17-alpine   Up 12 seconds (healthy)   5432/tcp
+etape5-web-1   etape5-web           Up 7 seconds              0.0.0.0:8080->5000/tcp
+```
+
+Lecture : la base passe `Healthy` avant que le web ne démarre (effet du `depends_on`). Dans la colonne PORTS, le web est publié sur `0.0.0.0:8080`, alors que la base n'affiche que `5432/tcp`, sans adresse : elle n'est pas exposée.
+
+### Preuve HTTP
+
+`curl` est un client HTTP en ligne de commande : il affiche la réponse brute, avec son code de statut, là où un navigateur ne montre que la page mise en forme.
+
+Depuis la VM :
+
+```bash
+curl -i http://localhost:8080/
+```
+```
+HTTP/1.1 200 OK
+Server: gunicorn
+Content-Type: text/html; charset=utf-8
+
+<h1>TIC-VRT3 : étape 5</h1><p>Nombre de visites : 1</p><p>Page servie par le conteneur 0fb73c2e3e3a</p>
+```
+
+Second appel : `Nombre de visites : 2`. Route de contrôle : `curl http://localhost:8080/health` renvoie `OK`.
+
+Depuis Windows, navigateur sur `http://192.168.56.10:8080` (réseau Host-Only) : `Nombre de visites : 3`.
+
+| Test | Ce qu'il prouve |
+|---|---|
+| `HTTP/1.1 200 OK`, `Server: gunicorn` | L'application répond en HTTP, servie par gunicorn |
+| Compteur 1 puis 2 | Chaque requête écrit en base : le web communique avec PostgreSQL |
+| Navigateur Windows à 3 | Le service est joignable depuis l'extérieur de la VM, et les deux clients partagent la même base |
+| `0fb73c2e3e3a` | Identifiant (et nom de machine) du conteneur web, visible dans `docker ps` |
+
+Trajet d'une requête : client, port 8080 de la VM, port 5000 du conteneur web, gunicorn, Flask, fonction `accueil()`, conteneur `db` par le réseau interne, puis réponse.
+
+### Persistance des données
+
+**Test 1 : suppression des conteneurs, volume conservé**
+
+```bash
+docker compose down          # supprime les 2 conteneurs et le réseau
+docker compose ps -a         # vide
+docker volume ls             # etape5_donnees-db toujours présent
+docker compose up -d         # recrée réseau et conteneurs, réutilise le volume
+curl http://localhost:8080/
+# Nombre de visites : 4, servi par le conteneur 8d756bf7adca (nouveau conteneur)
+```
+
+**Test 2 (contre-preuve) : suppression du volume**
+
+```bash
+docker compose down -v       # supprime aussi le volume
+docker compose up -d         # volume recréé vide
+curl http://localhost:8080/
+# Nombre de visites : 1
+```
+
+| Commande | Conteneurs | Volume | Compteur |
+|---|---|---|---|
+| `down` puis `up` | recréés | conservé | continue (4) |
+| `down -v` puis `up` | recréés | supprimé | repart à 1 |
+
+Les conteneurs sont jetables, les données ne le sont pas : c'est le volume, et lui seul, qui porte les données de PostgreSQL.
+
+### Versionnement
+
+Fichiers copiés de la VM vers Windows avec `scp` (copie par SSH), puis dans le dépôt depuis WSL :
+
+```powershell
+scp -P 2222 -r sonia@127.0.0.1:etape5 C:\Users\s.montchon\Downloads\ETNA\TIC-VRT3\containers\
+```
+```bash
+mkdir -p ~/TIC-VRT3/containers
+cp -r /mnt/c/Users/s.montchon/Downloads/ETNA/TIC-VRT3/containers/etape5 ~/TIC-VRT3/containers/
+git add --dry-run containers/    # .env absent de la liste : le .gitignore fonctionne
+```
+
+Pour relancer le projet ailleurs : copier `.env.example` en `.env`, y mettre un mot de passe, puis `docker compose up -d --build`.
+
+### Problèmes rencontrés et solutions
+
+**1. Augmentation de la RAM non prise en compte**
+Symptôme : après le passage de la VM à 2048 Mo dans VirtualBox, `free -h` affiche toujours `total 967Mi`.
+Cause : la VM n'était pas complètement éteinte au moment du changement ; VirtualBox ne modifie pas la mémoire d'une VM allumée ou en état sauvegardé.
+Solution : `sudo poweroff`, attente de l'état "Éteinte", nouveau réglage à 2048 Mo, redémarrage. `free -h` affiche `1,9Gi`. 2 Go sont nécessaires pour faire tourner Docker, PostgreSQL et la construction de l'image sans saturer la mémoire.
+
+**2. Versions des dépendances non figées au départ**
+Constat : un `requirements.txt` sans numéros de version installe la dernière version disponible au moment du build ; une reconstruction ultérieure pourrait donner une image différente, voire cassée (problème déjà rencontré sur un projet précédent avec des versions `>=`).
+Solution : versions relevées dans l'image avec `pip freeze`, écrites dans `requirements.txt`, puis image reconstruite. Le second build réutilise les couches en cache jusqu'à `COPY requirements.txt`, puis refait le `pip install` puisque le fichier a changé : démonstration du cache des couches.
+
+**3. Mot de passe de la base dans le dépôt Git**
+Risque : le fichier `.env` contient le mot de passe PostgreSQL et ne doit pas être publié.
+Solution : `.gitignore` contenant `.env`, et un `.env.example` versionné avec une valeur factice. Vérification avec `git add --dry-run` : le `.env` n'apparaît pas dans la liste des fichiers ajoutés.
+
+### Captures
+
+- [ ] `free -h` avant (967 Mi) et après (1,9 Gi)
+- [ ] Ajout du dépôt Docker (`Suites: trixie`)
+- [ ] `docker --version`, `docker compose version`, `docker run hello-world`
+- [ ] Build de l'image et `docker images`
+- [ ] `requirements.txt` figé
+- [ ] `docker compose up -d --build` et `docker compose ps` (db healthy, web up)
+- [ ] `curl -i` (200 OK, compteur 1 puis 2) et `/health`
+- [ ] Navigateur Windows sur `http://192.168.56.10:8080`
+- [ ] `down`, `ps -a` vide, `volume ls`, `up`, compteur à 4
+- [ ] `down -v`, `up`, compteur à 1
+- [ ] `git add --dry-run` sans `.env`
+- [ ] Instantané VirtualBox `docker-ok`
